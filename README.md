@@ -58,10 +58,10 @@ data/                    Downloaded Divvy files (not committed, see "Data licenc
 ```bash
 git clone <repository URL>
 cd <repository folder>
-docker compose up --build --exit-code-from loader
+docker compose up --build --attach loader --exit-code-from loader
 ```
 
-The command builds the loader image, starts MongoDB, loads both files and stops when the loader has finished. It takes a few minutes on the first run. The last lines of the log should read:
+The command builds the loader image, starts MongoDB, loads both files and stops when the loader has finished. `--attach loader` shows only the loader's messages; MongoDB's own log is available with `docker compose logs mongodb`. It takes a few minutes on the first run. The last lines of the log should read:
 
 ```
 ... INFO trips stored with schema_version 1: 365,069
@@ -89,7 +89,7 @@ Times are stored in UTC and converted back to Chicago time inside the queries.
 ### Run the loader again
 
 ```bash
-docker compose up --exit-code-from loader
+docker compose up --attach loader --exit-code-from loader
 ```
 
 The second run uses the files already in `data/`, inserts 0 trips and reports all valid trips as "already stored". Each run adds a record to `ingestion_runs`.
@@ -165,7 +165,7 @@ The rules come from profiling both files before development:
 | Keep trips longer than 24 hours and trips without an end station | Real but unusual trips | Counted under `kept_with_warnings` |
 | Convert Chicago local time to UTC | Durations stay correct across clock changes | All times stored in UTC |
 
-A rejected trip is counted under the first rule it breaks. Expected result: all 365,069 trips from 2019 and 419,211 of 426,887 trips from 2020 (7,676 rejected), 784,280 in total.
+A rejected trip is counted under the first rule it breaks. Result: all 365,069 trips from 2019 and 419,211 of 426,887 trips from 2020 are stored, 784,280 in total. The 7,676 rejected 2020 trips are 7,671 too short and 5 at "HQ QR".
 
 ## Configuration
 

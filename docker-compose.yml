@@ -1,5 +1,5 @@
 # Bike-share trip data store: a MongoDB database and a one-off Python loader.
-# Run everything with:  docker compose up --build --exit-code-from loader
+# Run everything with:  docker compose up --build --attach loader --exit-code-from loader
 
 services:
   mongodb:

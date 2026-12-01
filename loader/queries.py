@@ -123,7 +123,7 @@ def rider_app(station_id, station_name):
 
 if __name__ == "__main__":
     if db.trips.count_documents({}) == 0:
-        sys.exit("No trips found. Load the data first: docker compose up --build --exit-code-from loader")
+        sys.exit("No trips found. Load the data first: docker compose up --build --attach loader --exit-code-from loader")
     data_team()
     planners()
     station_id, station_name = dispatchers()
