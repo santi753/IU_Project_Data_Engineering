@@ -1,0 +1,37 @@
+# Bike-share trip data store: a MongoDB database and a one-off Python loader.
+# Run everything with:  docker compose up --build --exit-code-from loader
+
+services:
+  mongodb:
+    image: mongo:8.0                      # Docker Official Image, pinned major.minor version
+    container_name: bikeshare-mongodb
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:-bikeshare}   # local default only
+      MONGO_INITDB_DATABASE: bikeshare
+    ports:
+      - "127.0.0.1:27017:27017"           # reachable from this computer only
+    volumes:
+      - mongo-data:/data/db               # database files survive container restarts
+      - ./mongo-init:/docker-entrypoint-initdb.d:ro   # runs init.js on the first start
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  loader:
+    build: ./loader
+    container_name: bikeshare-loader
+    depends_on:
+      mongodb:
+        condition: service_healthy        # start loading only when MongoDB answers
+    environment:
+      MONGO_URI: mongodb://${MONGO_USER:-admin}:${MONGO_PASSWORD:-bikeshare}@mongodb:27017/?authSource=admin
+      MONGO_DB: bikeshare
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data                      # downloaded Divvy files are kept here
+
+volumes:
+  mongo-data:

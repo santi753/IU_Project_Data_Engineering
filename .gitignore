@@ -1,0 +1,7 @@
+# Divvy raw data is downloaded at run time and must not be republished (Divvy licence)
+data/*
+!data/.gitkeep
+
+__pycache__/
+*.pyc
+.env
