@@ -4,8 +4,9 @@ For each file the loader:
   1. uses the copy in DATA_DIR or downloads it from Divvy,
   2. detects the file format (v1 = 2019 columns, v2 = 2020 columns),
   3. reads the CSV in batches of 10,000 rows,
-  4. converts times to UTC, rejects invalid trips and maps every row to the
-     shared document shape,
+  4. normalizes every row at the entrance: converts times to UTC, rejects
+     invalid trips and maps the row to the one trip document that all queries
+     use, whatever the file format,
   5. inserts the batch into the "trips" collection (trips already stored are
      skipped, so running the loader again adds nothing),
   6. writes a summary of the file to the "ingestion_runs" collection.
@@ -36,9 +37,11 @@ LOCAL_TIMEZONE = "America/Chicago"   # Divvy timestamps are Chicago local time
 MIN_DURATION_S = 60                  # Divvy's own rule: shorter trips are not real trips
 TEST_STATION = "HQ QR"               # internal test location, not customer trips
 
-# The two Divvy file formats. "columns" maps the file's columns to the shared
-# fields; "extra" lists the format-specific columns, stored unchanged in the
-# document's "extra" field with the type given here.
+# The two Divvy file formats. "columns" maps the file's columns to the
+# normalized fields used by the queries. "source_fields" lists the columns that
+# exist only in this format; they are kept in the document's "source_fields"
+# for traceability (with the type given here) and are not queried.
+# A new file format needs only a new entry here; the queries stay unchanged.
 FORMATS = {
     1: {  # files up to 2019
         "columns": {
@@ -51,7 +54,7 @@ FORMATS = {
             "to_station_name": "end_station_name",
             "usertype": "rider_type",
         },
-        "extra": {"bikeid": "integer", "tripduration": "number", "gender": "text",
+        "source_fields": {"bikeid": "integer", "tripduration": "number", "gender": "text",
                   "birthyear": "integer", "usertype": "text"},
     },
     2: {  # files from 2020
@@ -65,7 +68,7 @@ FORMATS = {
             "end_station_name": "end_station_name",
             "member_casual": "rider_type",
         },
-        "extra": {"rideable_type": "text", "start_lat": "number", "start_lng": "number",
+        "source_fields": {"rideable_type": "text", "start_lat": "number", "start_lng": "number",
                   "end_lat": "number", "end_lng": "number"},
     },
 }
@@ -106,7 +109,7 @@ def get_csv(name):
 def detect_format(columns):
     """Return the format version whose columns are all present in the file."""
     for version, fmt in FORMATS.items():
-        if set(fmt["columns"]) | set(fmt["extra"]) <= set(columns):
+        if set(fmt["columns"]) | set(fmt["source_fields"]) <= set(columns):
             return version
     raise ValueError(f"Unknown file format with columns {list(columns)}")
 
@@ -130,16 +133,17 @@ def to_type(text, kind):
     return numbers.astype("Int64") if kind == "integer" else numbers
 
 
-def standardise(rows, version):
-    """Map one batch of raw text rows to the shared fields and the extra fields."""
+def normalize(rows, version):
+    """Map one batch of raw text rows to the normalized fields and the source-only fields."""
     fmt = FORMATS[version]
-    trips = pd.DataFrame({shared: rows[column] for column, shared in fmt["columns"].items()})
+    trips = pd.DataFrame({field: rows[column] for column, field in fmt["columns"].items()})
     trips["started_at"] = to_utc(trips["started_at"])
     trips["ended_at"] = to_utc(trips["ended_at"])
     trips["duration_s"] = (trips["ended_at"] - trips["started_at"]).dt.total_seconds()
     trips["rider_type"] = trips["rider_type"].map(RIDER_TYPES)
-    extra = pd.DataFrame({column: to_type(rows[column], kind) for column, kind in fmt["extra"].items()})
-    return trips, extra
+    source_fields = pd.DataFrame({column: to_type(rows[column], kind)
+                                  for column, kind in fmt["source_fields"].items()})
+    return trips, source_fields
 
 
 def rejection_reasons(trips):
@@ -161,23 +165,23 @@ def clean(value):
     return None if pd.isna(value) else value
 
 
-def to_documents(trips, extra, version, source_file, loaded_at):
+def to_documents(trips, source_fields, version, source_file, loaded_at):
     """Build one MongoDB document per trip."""
     documents = []
-    for trip, extra_fields in zip(trips.to_dict("records"), extra.to_dict("records")):
+    for trip, kept_fields in zip(trips.to_dict("records"), source_fields.to_dict("records")):
         end_station = None
         if not pd.isna(trip["end_station_id"]):
             end_station = {"id": trip["end_station_id"], "name": clean(trip["end_station_name"])}
         documents.append({
             "_id": trip["trip_id"],
-            "schema_version": version,
+            "source_format": version,
             "started_at": trip["started_at"].to_pydatetime(),
             "ended_at": trip["ended_at"].to_pydatetime(),
             "duration_s": int(trip["duration_s"]),
             "start_station": {"id": trip["start_station_id"], "name": clean(trip["start_station_name"])},
             "end_station": end_station,
             "rider_type": trip["rider_type"],
-            "extra": {field: clean(value) for field, value in extra_fields.items()},
+            "source_fields": {field: clean(value) for field, value in kept_fields.items()},
             "source_file": source_file,
             "loaded_at": loaded_at,
         })
@@ -207,7 +211,7 @@ def load_file(db, name):
 
     run = {
         "source_file": name,
-        "schema_version": version,
+        "source_format": version,
         "started_at": datetime.now(timezone.utc),
         "rows_read": 0,
         "inserted": 0,
@@ -220,7 +224,7 @@ def load_file(db, name):
     # dtype=str: read every value as text and convert types explicitly.
     batches = pd.read_csv(csv_path, dtype=str, chunksize=BATCH_SIZE)
     for number, rows in enumerate(batches, start=1):
-        trips, extra = standardise(rows, version)
+        trips, source_fields = normalize(rows, version)
         reasons = rejection_reasons(trips)
         valid = reasons == ""
         for reason, count in reasons[~valid].value_counts().items():
@@ -230,7 +234,7 @@ def load_file(db, name):
         run["kept_with_warnings"]["over_24h"] += int((kept["duration_s"] > 24 * 3600).sum())
         run["kept_with_warnings"]["missing_end_station"] += int(kept["end_station_id"].isna().sum())
 
-        documents = to_documents(kept, extra[valid], version, name, run["started_at"])
+        documents = to_documents(kept, source_fields[valid], version, name, run["started_at"])
         inserted, duplicates = insert_batch(db.trips, documents)
 
         run["rows_read"] += len(rows)
@@ -261,8 +265,8 @@ def main():
             load_file(db, name.strip())
 
         for version in FORMATS:
-            count = db.trips.count_documents({"schema_version": version})
-            log.info("trips stored with schema_version %d: %s", version, f"{count:,}")
+            count = db.trips.count_documents({"source_format": version})
+            log.info("trips stored from source format %d: %s", version, f"{count:,}")
         log.info("Done: %s trips in the trips collection", f"{db.trips.count_documents({}):,}")
     except (PyMongoError, OSError, ValueError, zipfile.BadZipFile) as error:
         log.error("Loading failed: %s", error)
